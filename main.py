@@ -4,13 +4,17 @@
 数据源与云崽Bot、早柚核心同源，均为 Enka.Network 公开接口。
 接口与字段解析严格遵循官方文档：https://api.enka.network/#/api_chs
 
-命令：/查询角色 原神UID 角色名
-示例：/查询角色 100085620 奥黛塔
+命令：
+    /查询角色 原神UID 角色名    查询角色面板、武器与圣遗物详情
+    /更新缓存                   强制刷新本地静态数据缓存（角色名 / 圣遗物 / 武器等）
+示例：
+    /查询角色 100085620 奥黛塔
 """
 
 import asyncio
 import json
 import os
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -41,13 +45,20 @@ DATA_BASE_LIST = [
     "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/gi/",
 ]
 
+# 官方静态数据表：角色名 / 名称本地化 / 圣遗物套装 / 武器
 STATIC_FILES = ("avatars.json", "locs.json", "relics.json", "weapons.json")
+
+# 角色别称本地文件（位于插件数据目录，可手动补充新角色的别称）
+ALIASES_FILE = "aliases.json"
 
 # 插件名：用于确定数据目录 data/plugin_data/<PLUGIN_NAME>
 PLUGIN_NAME = "genshin_panel"
 
 # 插件版本
-PLUGIN_VERSION = "1.3.3"
+PLUGIN_VERSION = "1.3.4"
+
+# 手动触发「更新缓存」的最小间隔（秒），避免被频繁触发刷接口
+CACHE_MIN_INTERVAL = 60
 
 # ---------------------------------------------------------------------------
 # 字段映射
@@ -136,7 +147,9 @@ PROP_NAME_FALLBACK = {
     "FIGHT_PROP_ICE_ADD_HURT": "冰元素伤害加成",
 }
 
-# 角色常用别名，仅用于辅助匹配，不影响官方名称解析
+# 角色常用别名。角色「名称」来自官方数据表，别名仅用于辅助匹配。
+# 这里的内置表会作为初始内容写入数据目录的 aliases.json，
+# 之后可在该文件里手动补充新角色的别名，无需改动代码。
 ALIAS_MAP: Dict[str, List[str]] = {
     "芙宁娜": ["芙芙", "水神", "芙卡洛斯"],
     "那维莱特": ["龙王", "那维", "水龙"],
@@ -162,6 +175,7 @@ ALIAS_MAP: Dict[str, List[str]] = {
     "希诺宁": ["希希"],
     "丝柯克": ["师父"],
     "爱可菲": ["大厨", "厨子"],
+    "安娜丝塔夏": ["冰神", "女皇"],
 }
 
 
@@ -193,11 +207,17 @@ class GenshinPanelPlugin(Star):
         self._session: Optional[aiohttp.ClientSession] = None
         self._data_lock: Optional[asyncio.Lock] = None
         self._data_ready = False
+        self._last_update_ts = 0.0
 
         self.avatars: Dict[str, Any] = {}
         self.locs: Dict[str, str] = {}
         self.relic_sets: Dict[str, Any] = {}
         self.weapons: Dict[str, Any] = {}
+
+        # 角色别称：内置表 + 数据目录 aliases.json 的合并结果
+        self.aliases: Dict[str, List[str]] = {
+            name: list(items) for name, items in ALIAS_MAP.items()
+        }
 
         # 持久化数据目录：data/plugin_data/genshin_panel
         self.cache_dir = self._resolve_data_dir()
@@ -290,33 +310,72 @@ class GenshinPanelPlugin(Star):
             text = await resp.text()
             return json.loads(text)
 
-    async def _load_static_file(self, filename: str) -> Any:
-        """优先读本地缓存，缺失时从镜像下载并缓存。"""
-        cache_path = os.path.join(self.cache_dir, filename)
-        if os.path.exists(cache_path):
-            try:
-                with open(cache_path, "r", encoding="utf-8") as fp:
-                    return json.load(fp)
-            except Exception:
-                pass
+    def _cache_path(self, filename: str) -> str:
+        return os.path.join(self.cache_dir, filename)
 
+    def _read_cache(self, filename: str) -> Any:
+        """读取本地缓存文件；不存在或损坏时返回 None。"""
+        path = self._cache_path(filename)
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                return json.load(fp)
+        except Exception:
+            return None
+
+    def _write_cache(self, filename: str, data: Any) -> None:
+        """原子写入缓存文件，避免写入中断损坏旧数据。"""
+        os.makedirs(self.cache_dir, exist_ok=True)
+        path = self._cache_path(filename)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    async def _download_static(self, filename: str) -> Any:
+        """从多个镜像尝试下载单个静态数据表（不读取本地缓存）。"""
         last_err: Optional[Exception] = None
         for base in DATA_BASE_LIST:
             try:
-                data = await self._fetch_json(base + filename)
-                try:
-                    os.makedirs(self.cache_dir, exist_ok=True)
-                    with open(cache_path, "w", encoding="utf-8") as fp:
-                        json.dump(data, fp, ensure_ascii=False)
-                except Exception:
-                    pass
-                return data
+                return await self._fetch_json(base + filename)
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 continue
         if last_err is not None:
             raise last_err
         return None
+
+    async def _load_static_file(self, filename: str) -> Any:
+        """优先读本地缓存，缺失时从镜像下载并缓存。"""
+        data = self._read_cache(filename)
+        if data is not None:
+            return data
+
+        data = await self._download_static(filename)
+        if data is not None:
+            try:
+                self._write_cache(filename, data)
+            except Exception:
+                pass
+        return data
+
+    def _apply_static(
+        self,
+        avatars: Any,
+        locs_all: Any,
+        relics: Any,
+        weapons: Any,
+    ) -> None:
+        """把静态数据应用到内存；传入 None 表示该项不可用，保留原值。"""
+        if isinstance(avatars, dict):
+            self.avatars = avatars
+        if isinstance(locs_all, dict):
+            self.locs = locs_all.get("zh-cn") or {}
+        if isinstance(relics, dict):
+            self.relic_sets = relics.get("Sets") or {}
+        if isinstance(weapons, dict):
+            self.weapons = weapons
 
     async def ensure_data(self) -> None:
         """确保官方静态数据已加载（懒加载，首次查询时执行）。"""
@@ -333,20 +392,115 @@ class GenshinPanelPlugin(Star):
             relics = await self._load_static_file("relics.json")
             weapons = await self._load_static_file("weapons.json")
 
-            self.avatars = avatars or {}
-            if isinstance(locs_all, dict):
-                self.locs = locs_all.get("zh-cn") or {}
-            self.relic_sets = (relics or {}).get("Sets") or {}
-            self.weapons = weapons or {}
+            self._apply_static(avatars, locs_all, relics, weapons)
+
+            # 别称文件与内存别称表
+            self._ensure_aliases_file()
+            self._load_aliases()
 
             self._data_ready = True
 
-    async def initialize(self) -> None:
-        """插件激活时预热数据，失败不影响后续懒加载。"""
+    async def refresh_static_data(self) -> str:
+        """强制重新下载官方静态数据表并立即生效，返回面向用户的结果摘要。"""
+        if self._data_lock is None:
+            self._data_lock = asyncio.Lock()
+        async with self._data_lock:
+            lines: List[str] = []
+            ok_files = 0
+            for filename in STATIC_FILES:
+                try:
+                    data = await self._download_static(filename)
+                except Exception as exc:  # noqa: BLE001
+                    lines.append(f"▫ {filename}：更新失败（{exc}），已保留原有缓存")
+                    continue
+                if data is None:
+                    lines.append(
+                        f"▫ {filename}：更新失败（未获取到数据），已保留原有缓存"
+                    )
+                    continue
+                try:
+                    self._write_cache(filename, data)
+                except Exception as exc:  # noqa: BLE001
+                    lines.append(f"▫ {filename}：写入失败（{exc}），已保留原有缓存")
+                    continue
+                ok_files += 1
+                lines.append(f"▫ {filename}：已更新（{self._count_items(filename, data)}）")
+
+            # 读回缓存并应用，保证内存数据与磁盘一致；读不到则保留旧值
+            self._apply_static(
+                self._read_cache("avatars.json"),
+                self._read_cache("locs.json"),
+                self._read_cache("relics.json"),
+                self._read_cache("weapons.json"),
+            )
+
+            self._ensure_aliases_file()
+            self._load_aliases()
+            self._data_ready = True
+
+        alias_count = sum(len(items) for items in self.aliases.values())
+        if ok_files == len(STATIC_FILES):
+            head = "本地缓存已更新 ✅"
+        else:
+            head = "本地缓存更新未完全成功 ⚠️（失败项已保留原有缓存，可稍后重试）"
+
+        tail = [
+            f"▫ 角色别称：当前共 {alias_count} 条"
+            "（官方数据表不含别称，可在数据目录的 aliases.json 中补充后再次执行本命令）",
+            f"数据目录：{self.cache_dir}",
+        ]
+        return "\n".join([head, *lines, *tail])
+
+    @staticmethod
+    def _count_items(filename: str, data: Any) -> str:
+        """生成某个数据表的条目数量描述（失败时返回「已写入」）。"""
         try:
-            await self.ensure_data()
+            if filename == "avatars.json" and isinstance(data, dict):
+                return f"{len(data)} 个角色"
+            if filename == "weapons.json" and isinstance(data, dict):
+                return f"{len(data)} 把武器"
+            if filename == "relics.json" and isinstance(data, dict):
+                return f"{len(data.get('Sets') or {})} 套圣遗物"
+            if filename == "locs.json" and isinstance(data, dict):
+                return f"{len(data.get('zh-cn') or {})} 条名称文本"
         except Exception:
             pass
+        return "已写入"
+
+    # ------------------------------ 角色别称 ------------------------------
+
+    def _ensure_aliases_file(self) -> None:
+        """首次运行时把内置别称表落盘，方便之后手动补充新角色别称。"""
+        path = self._cache_path(ALIASES_FILE)
+        if os.path.exists(path):
+            return
+        try:
+            self._write_cache(ALIASES_FILE, ALIAS_MAP)
+        except Exception:
+            pass
+
+    def _load_aliases(self) -> None:
+        """合并内置别称表与数据目录 aliases.json（后者可手动维护）。"""
+        merged: Dict[str, List[str]] = {
+            name: [a for a in items if isinstance(a, str)]
+            for name, items in ALIAS_MAP.items()
+        }
+
+        extra = self._read_cache(ALIASES_FILE)
+        if isinstance(extra, dict):
+            for name, items in extra.items():
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                if isinstance(items, str):
+                    items = [items]
+                if not isinstance(items, list):
+                    continue
+                bucket = merged.setdefault(name, [])
+                for alias in items:
+                    if isinstance(alias, str) and alias and alias not in bucket:
+                        bucket.append(alias)
+
+        self.aliases = merged
 
     # ------------------------------ 名称解析 ------------------------------
 
@@ -404,7 +558,9 @@ class GenshinPanelPlugin(Star):
 
         # 3) 别名精确匹配
         for char in characters:
-            aliases = [a.lower() for a in ALIAS_MAP.get(self.avatar_name(char), [])]
+            aliases = [
+                a.lower() for a in self.aliases.get(self.avatar_name(char), [])
+            ]
             if low in aliases:
                 return char, ""
 
@@ -414,7 +570,7 @@ class GenshinPanelPlugin(Star):
             name_low = name.lower()
             if low in name_low or name_low in low:
                 return char, ""
-            for alias in ALIAS_MAP.get(name, []):
+            for alias in self.aliases.get(name, []):
                 alias_low = alias.lower()
                 if low in alias_low or alias_low in low:
                     return char, ""
@@ -649,6 +805,27 @@ class GenshinPanelPlugin(Star):
             return
 
         yield event.plain_result(self.format_character(target))
+
+    @filter.command("更新缓存", alias={"刷新缓存", "更新原神缓存", "更新角色缓存"})
+    async def update_cache(self, event: AstrMessageEvent):
+        """强制刷新本地静态数据缓存：/更新缓存"""
+        now = time.monotonic()
+        if now - self._last_update_ts < CACHE_MIN_INTERVAL:
+            wait = int(CACHE_MIN_INTERVAL - (now - self._last_update_ts)) + 1
+            yield event.plain_result(f"缓存刚刚才更新过，请 {wait} 秒后再试。")
+            return
+
+        # 先占位，避免并发重复触发
+        self._last_update_ts = now
+        yield event.plain_result("正在更新本地缓存数据，请稍候……")
+
+        try:
+            report = await self.refresh_static_data()
+        except Exception as exc:  # noqa: BLE001
+            yield event.plain_result(f"更新缓存失败：{exc}\n请检查网络后重试。")
+            return
+
+        yield event.plain_result(report)
 
     async def terminate(self) -> None:
         """插件卸载 / 重载时关闭请求会话。"""
